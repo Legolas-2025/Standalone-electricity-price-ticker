@@ -2,6 +2,401 @@
 
 All notable changes to this project are documented here.
 
+## v7.7 - Automatic Fallback Price Source (2026-12-26)
+
+Two changes on top of v7.6: the primary price source gets an automatic
+fallback, so a provider outage no longer leaves the display empty, and every
+HTTPS request now carries an explicit TLS trust anchor, which Arduino-ESP32
+core 4.x requires.
+
+Fee/VAT math, NVS layout, DST logic, 48-hour scrolling behaviour, Midnight
+Bridge logic and button handling are unchanged. All v7.6 fixes (H, I, J), all
+v7.5 DST fixes (A-F2), all v7.4 scheduling fixes (A, B, E, G) and all v7.2
+button/screen fixes (1, 2, 4) are preserved.
+
+### Fix K - Automatic fallback price source (spot.56k.guru)
+
+**Problem**
+
+The ticker had a single point of failure. When `api.energy-charts.info`
+returned an error, the device had no data at all: the LCD showed "No data for
+today / Press & hold to / refresh manually" and the white LED stayed off,
+until either the provider recovered or the next scheduled fetch happened. The
+retry cadence is 10 minutes in the midnight phase and 30 minutes in the
+afternoon tomorrow-window, so a provider outage can blank the display for
+tens of minutes.
+
+**Fix**
+
+A second, independent day-ahead price source is consulted **only after the
+primary has failed**:
+
+```text
+https://spot.56k.guru/api/v2/hass?currency=EUR&area=SI&interval=PT15M
+```
+
+The fallback is reached from exactly three places, all of them inside
+`fetchAndProcessData()`:
+
+| Primary failure | Where it is handled |
+|---|---|
+| HTTP request failed (non-2xx or transport error) | `primaryFailed = true` -> fallback |
+| Response could not be parsed as JSON | direct `attemptFallbackSource()` call |
+| Response parsed but held the wrong market day | `primaryFailed = true` -> fallback |
+
+The primary is always attempted first and it wins whenever it answers - the
+fallback is a failover, never a parallel or replacement source.
+
+**The fallback is translated into the primary's own schema.** The fallback
+payload looks like this:
+
+```json
+{"source":"...","avg":"0.09",...,
+ "data":[{"st":"2026-12-24T23:00:00.000Z","p":"0.13469"}, ...]}
+```
+
+It is converted into the primary's `{"unix_seconds":[...],"price":[...]}`
+schema and then handed to the **unchanged** `processJsonData()` /
+`saveDataToNVS()` path. NVS persistence, the DST-aware hour-block logic,
+the Midnight Bridge, the fee/VAT math, the LCD rendering and the 48-hour
+scrolling therefore behave identically no matter which source the data came
+from.
+
+**Units.** The primary publishes EUR/MWh, the fallback publishes EUR/kWh. The
+firmware stores EUR/MWh (it divides by 1000.0 at the very end when it formats
+a price), so every fallback price is multiplied by 1000 on the way in. The
+stored value is therefore the same number the primary would have produced and
+the displayed price is unchanged.
+
+**Resolution.** `interval=PT15M` is pinned explicitly in the fallback URL. The
+firmware hardcodes four quarter-hour slots per hour block, so the 15-minute
+grid is a hard requirement - and `interval=PT60M` is not merely coarse, it
+returns an **empty** data array for SI.
+
+**Memory.** The fallback response is ~14 kB with 288 entries. Parsing it with
+ArduinoJson would need a ~24 kB document, which does not fit on the ESP32-C3
+alongside the two existing 4 kB documents. The payload is therefore parsed by
+a small hand-written scanner that extracts only the entries belonging to today
+and tomorrow, into two static 100-slot buffers (1.6 kB of DRAM in total, held
+outside the 8 kB loop-task stack). The scanner itself allocates nothing
+beyond the response string.
+
+**Safety.** Three guards keep a bad fallback response from doing harm:
+
+- A day is only accepted when it holds at least **92** slots (92 on a
+  spring-forward day, 96 normally, 100 on a fall-back day). A partially
+  published day can therefore never overwrite good data.
+- The target day is validated **before** the live document is touched, so a
+  wrong-day fallback cannot destroy data that is already on the display.
+- The fallback never replaces a day the primary has already delivered.
+
+A 60 s cooldown refuses a second fallback request inside that window, so a
+failing primary cannot turn into a burst of requests.
+
+### Fix L - HTTPS requests need an explicit TLS trust anchor (Arduino core 4.x)
+
+**Problem**
+
+Not a fallback problem - this breaks **every** HTTPS request the firmware
+makes, the primary one included, and it does so silently.
+
+Arduino-ESP32 core 4.x changed the `HTTPClient`. On core 2.x and 3.x an
+`https` request without a CA certificate silently fell back to
+`setInsecure()` and worked. On core 4.x that fallback is gone, and the core
+states the new rule itself:
+
+> "HTTPS URLs need a trust anchor: a CA certificate passed to
+> `begin(url, CAcert)`, `useBuiltinCACertBundle()` or `setInsecure()`. Otherwise the
+> connection is refused."
+
+A firmware that just calls `http.begin(url)` therefore has its connection
+refused by the TLS layer **before a single packet leaves the device**.
+`HTTPClient::GET()` returns `-1` (`HTTPC_ERROR_CONNECTION_REFUSED`) within a
+millisecond or two.
+
+**Symptom on the device**
+
+```text
+[DEBUG] Fetching Today's Data...
+[DEBUG] HTTP GET TODAY rc=-1 took 1 ms
+[DEBUG] Fallback GET rc=-1 took 0 ms
+[DEBUG] Fallback source did not deliver usable data
+```
+
+and a permanently empty display:
+
+```text
+No data for today
+Press & hold to
+refresh manually
+```
+
+The 1 ms and 0 ms durations are the tell: no DNS lookup, no TCP handshake and
+no TLS handshake ever happened. The device was online the whole time - NTP had
+just synchronised a few hundred milliseconds earlier - which is what makes
+this so confusing to diagnose. The same firmware built against core 3.3.12
+worked, so the core upgrade is the trigger.
+
+**Fix**
+
+Every HTTPS request now establishes a trust anchor before it is sent:
+
+```cpp
+void prepareHttpsClient(HTTPClient& http) {
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && (ESP_ARDUINO_VERSION_MAJOR >= 4)
+    http.useBuiltinCACertBundle();
+#else
+    (void)http;   // core 2.x / 3.x: the HTTPClient falls back to setInsecure()
+#endif
+}
+```
+
+`useBuiltinCACertBundle()` validates the server certificate against the
+Mozilla root CA bundle built into the core - about 70 kB of flash, linked only
+when it is called. That is the same level of verification the ESPHome build
+gets for free, so it is the default here. On core 2.x and 3.x the HTTPClient
+still falls back to `setInsecure()` on its own, so the version guard leaves those
+builds untouched.
+
+### Fix L and the flash budget
+
+The CA bundle is not free: it costs **69 290 bytes** of flash on this
+firmware. Measured on the target board (Seeed XIAO ESP32-C3, ESP32 Arduino
+core 4.0.0, ESP32-C3 toolchain 2512):
+
+| Build | Sketch size | App partition | Result |
+|---|---|---|---|
+| v7.6, before this release | 1 253 937 B (95 %) | 1 310 720 B | fits, 56 kB spare |
+| v7.7 with the CA bundle | 1 336 631 B (102 %) | 1 310 720 B | **does not fit** |
+| v7.7 with `setInsecure()` | 1 267 341 B (96 %) | 1 310 720 B | fits, 43 kB spare |
+| v7.7 with the CA bundle, `min_spiffs` scheme | 1 336 631 B (67 %) | 1 966 080 B | fits, 629 kB spare |
+
+The board's **default** partition scheme gives the app a 1.25 MB partition
+(`default.csv`: app0 = 0x140000), and this firmware was already at 95 % before
+this release - so the CA bundle simply does not fit there. That is what the
+"text section exceeds available space in board" error was.
+
+Two ways out, and the firmware takes the second one automatically:
+
+1. **Select a partition scheme with a larger app partition.** For the XIAO
+   ESP32-C3 the useful ones are *Minimal SPIFFS (1.9MB APP with OTA)* -
+   1 966 080 B, OTA kept - and *Huge app* - 3 145 728 B, no OTA. Both are in
+   Tools -> Partition Scheme.
+2. **Use `setInsecure()`**, which costs no flash.
+
+The sketch therefore picks the trust anchor from the partition scheme it is
+built with: the core passes the active scheme as `ARDUINO_PARTITION_<name>`,
+and every scheme with a 1.9 MB (or larger) app partition gets the CA bundle.
+Everything else, including the board default, gets `setInsecure()` - which is
+exactly what this firmware did on core 2.x / 3.x, where the HTTPClient fell
+back to `setInsecure()` on its own. **The sketch compiles against every partition
+scheme**, and the serial log states which trust anchor is in use:
+
+```text
+[DEBUG] TLS trust anchor: CA bundle (certificate validated)
+[DEBUG] TLS trust anchor: setInsecure (certificate NOT validated)
+```
+
+`TLS_TRUST_MODE` at the top of the sketch overrides the choice: 1 forces the CA
+bundle, -1 forces `setInsecure()`, 0 (the default) picks automatically.
+
+**Your WiFi credentials and stored prices survive the change.** The NVS
+partition sits at 0x9000 with the same size in every scheme, and an upload
+writes the bootloader, the partition table and the app - never the NVS. The
+firmware does not use SPIFFS/LittleFS at all, so the smaller SPIFFS area of
+`min_spiffs` costs nothing.
+
+### Recommendation
+
+Build with **Tools -> Partition Scheme -> Minimal SPIFFS (1.9MB APP with OTA)**
+(or *Huge app*). You get real certificate validation, 630 kB of headroom for
+future work instead of 43 kB, and OTA stays available. The partition table is
+flashed as part of every upload, so no bootloader burn and no erase is needed.
+
+**Diagnostics**
+
+Both request paths log the URL they are fetching and why the request failed. The
+error text comes from the core's own table - `HTTPClient::errorToString()`, which
+core 4.x ships as a public static helper - so the wording always matches the core
+release the firmware was built with. The firmware keeps a small `httpErrorText()`
+helper that calls it and falls back to its own table on core releases that do not
+provide it.
+
+This matters because core 4.0.0 renumbered the error codes: `-11` is
+`HTTPC_ERROR_READ_TIMEOUT` in core 4.0.0, while the same number meant
+`HTTPC_ERROR_TLS_FAILED` in core 3.x. A hand-written table cannot be right for
+both, so the core table is used.
+
+Measured on the device (XIAO ESP32-C3, core 4.0.0, board default partition scheme):
+
+```text
+[DEBUG] TLS trust anchor: setInsecure (certificate NOT validated)
+[DEBUG] GET https://api.energy-charts.info/price?bzn=SI&start=2026-12-26&end=2026-12-26
+[DEBUG] HTTP GET TODAY rc=-11 (read Timeout) took 18794 ms
+[DEBUG] Fallback GET rc=200 (http 200) took 1136 ms
+[DEBUG] Fallback payload: 14163 bytes
+[DEBUG] Fallback parse: 96 today / 96 tomorrow slots
+[DEBUG] Fallback today accepted: 96 slots
+```
+
+A failed `http.begin()` is now reported as a failed request instead of being
+mistaken for a successful one.
+
+### Fix L verification
+
+The diagnosis was taken from the installed core itself, not inferred:
+
+| Claim | Source |
+|---|---|
+| HTTPS needs an explicit trust anchor on core 4.x | `libraries/HTTPClient/src/HTTPClient.h` - "Otherwise the connection is refused." |
+| Without one, the TLS layer refuses the connection | `HTTPClient.cpp`, `TLSTraits::verify()` - "No trust anchor for HTTPS: ... return false" |
+| A refused connection surfaces as `rc = -1` | `sendRequest()` returns `returnError(HTTPC_ERROR_CONNECTION_REFUSED)`, and `HTTPC_ERROR_CONNECTION_REFUSED` is `-1` |
+| The failure happens before any network traffic | the refusal is raised inside `connect()`, before the socket is used - which is why the request took 1 ms |
+| `useBuiltinCACertBundle()` exists on the C3 | core 4.0.0 `HTTPClient.h` and `NetworkClientSecure.h`; the C3 SDK has `CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y` and `CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_FULL=y` |
+| Core 2.x / 3.x are unaffected | their HTTPClient falls back to `setInsecure()` when no CA certificate is given, so the version guard is a no-op there |
+
+The change is structural and was re-checked with the C++ lexer: braces,
+parentheses and brackets stay balanced and every existing scheduling
+statement keeps its occurrence count.
+
+### Hardware verification
+
+Flashed to the target device (Seeed XIAO ESP32-C3, ESP32 Arduino core 4.0.0,
+board default partition scheme) and confirmed from the serial monitor:
+
+```text
+[DEBUG] TLS trust anchor: setInsecure (certificate NOT validated)
+[DEBUG] GET https://api.energy-charts.info/price?bzn=SI&start=2026-12-26&end=2026-12-26
+[DEBUG] HTTP GET TODAY rc=-11 (read Timeout) took 18794 ms
+[DEBUG] Fallback GET rc=200 (http 200) took 1136 ms
+[DEBUG] Fallback payload: 14163 bytes
+[DEBUG] Fallback parse: 96 today / 96 tomorrow slots
+[DEBUG] Fallback today accepted: 96 slots
+[DEBUG] Fallback source accepted the data
+```
+
+**Fix L is confirmed on hardware.** The instant refusal is gone: the request now
+reaches the network instead of failing in 1 ms, and the trust-anchor line says
+which anchor is in use.
+
+**The primary source was unreachable from the device at that moment.**
+`api.energy-charts.info` failed twice, in two different ways: the TCP connect
+timed out after 5 004 ms (the firmware's own `HTTP_CONNECT_TIMEOUT`) and the
+read timed out after 18 794 ms - while the fallback host answered in 1.1 s over
+the same WiFi, with the same TLS stack. Both failures are transport-level
+conditions at the primary host, not a firmware fault, and the failover covered
+them: 96 slots for today and 96 for tomorrow were parsed, accepted and stored in
+NVS.
+
+Note that `-11` is `HTTPC_ERROR_READ_TIMEOUT` in core 4.0.0 - the same number
+meant `HTTPC_ERROR_TLS_FAILED` in core 3.x. That is why the error text now comes
+from the core's own `HTTPClient::errorToString()` table instead of a
+hand-written one.
+
+### Fix K verification
+
+The scanner, the day routing, the unit conversion and the acceptance guards
+were re-implemented line-for-line in a simulator and run against the live
+fallback API.
+
+**Live payload** (`?currency=EUR&area=SI&interval=PT15M`): 14 163 bytes, valid
+JSON, 288 entries. The simulator's scanner extracted all 288 entries and
+routed them by local calendar day:
+
+| Local day | Slots | Distinct local hours |
+|---|---|---|
+| day -1 | 96 | 24 |
+| day 0 (today) | 96 | 24 |
+| day +1 (tomorrow) | 96 | 24 |
+
+Each day's 96 slots are exactly 900 s apart and span 00:00-23:45 local time.
+
+**Unit equivalence.** For all 96 of today's slots the stored value
+`f32(f32(p) * 1000)` was compared with the primary's EUR/MWh value:
+
+- max |difference| in EUR/MWh: **0.000000000**
+- max |difference| in the displayed cents after the 12 % fee and the 22 % VAT:
+  **0** - every displayed price is identical to the primary path
+
+**DST routing.** The simulator was re-run with synthetic payloads for a
+spring-forward day (92 slots), a normal day (96) and a fall-back day (100):
+
+| Day | Slots generated | Slots routed | Local day(s) |
+|---|---|---|---|
+| 2026-03-29 spring-forward | 92 | 92 | 1 |
+| 2026-12-26 normal | 96 | 96 | 1 |
+| 2026-10-25 fall-back | 100 | 100 | 1 |
+
+All entries land on exactly one local calendar day each, so the DST
+transition days are routed correctly without any offset arithmetic.
+
+**Malformed payloads.** The scanner was exercised with an empty body, a
+non-JSON body, a truncated body, an unparsable timestamp, a missing price
+key, a non-numeric price, an out-of-range price and a timestamp without a
+timezone suffix. Every case yields zero routed entries and no crash - a
+malformed response can never corrupt the live document.
+
+**Structural checks.** The generated sketch was checked with a C++ lexer:
+braces, parentheses and brackets are all balanced, the brace depth never goes
+negative and ends at zero, and the occurrence counts of the existing
+scheduling statements (`nextScheduledFetchTime = now + 1800`,
+`nextScheduledFetchTime = now + 600`, `apiSuccessCount++`, `apiFailCount++`,
+`httpGetRetryCount++`) are identical to v7.6 - the fallback does not change
+any existing scheduling behaviour.
+
+**Provider outage.** While this release was being prepared the primary API
+was in fact serving **HTTP 503** for every request (bare endpoint, dated
+endpoint and a different bidding zone alike), which is exactly the condition
+the fallback exists for. The fallback returned a complete 288-entry payload
+throughout.
+
+### Diagnostics
+
+The secondary status screen (double-click) now reports which source the last
+accepted data came from and how the fallback has been doing:
+
+```text
+Src: energy-charts          <- primary answered
+FB 3 ok / 1 err             <- last accepted data came from the fallback
+```
+
+The serial log gains these lines:
+
+```text
+[DEBUG] HTTP GET TODAY rc=-1 took 1204 ms
+[DEBUG] Fallback GET rc=200 took 842 ms
+[DEBUG] Fallback payload: 14163 bytes
+[DEBUG] Fallback parse: 96 today / 96 tomorrow slots
+[DEBUG] Fallback today accepted: 96 slots
+[DEBUG] Fallback source accepted the data
+```
+
+### Files changed
+
+| File | Change |
+|---|---|
+| `ESP32_standalone_electricity_ticker_7_7.ino` | v7.6 base with Fix K |
+| `VERSION.md` | Current firmware updated to v7.7; v7.7 highlights section added |
+| `CHANGELOG.md` | v7.7 section added at top |
+| `README.md` | v7.7 section, fallback API section and status-screen notes added |
+| `PULL_REQUEST.md` | rewritten for v7.7 (fallback source, Fix L, flash budget) |
+
+### Not done / not verified
+
+- **Compiled for the target board** (XIAO ESP32-C3, ESP32 Arduino core 4.0.0,
+  toolchain 2512) with both partition schemes; the measured sizes are in the
+  flash-budget table above. **Flashed and verified on the device** - see the
+  hardware verification section.
+- The fallback logic was additionally verified by simulation against the live
+  API, and Fix L by reading the installed core's own source, before the
+  device test.
+- **The primary source was unreachable from the device during the test** (see
+  the hardware verification section). The failover handled it; the firmware
+  itself was not at fault.
+
+---
+
+
 ## v7.6 – Gesture-Safe Button + Single-Market-Day Tomorrow Fetch (2026-10-10)
 
 Two changes built on v7.5: the button path is rebuilt so a touch gesture survives
