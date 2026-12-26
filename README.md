@@ -1,6 +1,6 @@
 ![Standalone ESP32 Electricity Price Ticker](device_photo.jpg)
 
-# Electricity Price Ticker for XIAO ESP32‑C3 (Energy‑Charts)
+# Electricity Price Ticker for XIAO ESP32‑C3 (Energy‑Charts + Fallback)
 
 This project is an Arduino‑IDE‑friendly firmware for the **Seeed XIAO ESP32‑C3** that:
 
@@ -10,12 +10,92 @@ This project is an Arduino‑IDE‑friendly firmware for the **Seeed XIAO ESP32�
 - Displays current and upcoming prices on a **20x4 I²C 2004 LCD**.
 - Uses a white LED and an optional presence sensor to give quick visual feedback.
 - Stores daily price data in **NVS** to survive reboots and reduce API calls.
+- Falls back to a **second day-ahead price source**
+  ([spot.56k.guru](https://spot.56k.guru)) when the primary provider is
+  unreachable. The primary always wins; the fallback is pure failover (v7.7).
 
-The latest sketch implements **Version 7.6**, building on v7.5: DST `mktime()` hardening, explicit date bounds on today's API fetch, a complete sweep of the remaining non-reentrant `localtime()` call-sites and the fall-back-day fix in the daily average / min-max calculation all carry over unchanged. New in v7.6: the button path is rebuilt so a touch gesture survives a blocking HTTP fetch (Fix J), the tomorrow fetch asks for exactly one market day (Fix H) and the touch-pad polarity is declared once as `BUTTON_ACTIVE_HIGH` (Fix I). Fee/VAT math, NVS layout, 48-hour scrolling behaviour and Midnight Bridge logic are unchanged.
+The latest sketch implements **Version 7.7**, building on v7.6. New in v7.7: the primary Energy-Charts source now has an **automatic fallback** (spot.56k.guru) that is consulted only after the primary has failed, so a provider outage no longer leaves the display empty. Everything from v7.6 carries over unchanged: the gesture-safe button (Fix J), the single-market-day tomorrow fetch (Fix H), the declared touch-pad polarity (Fix I) and all the v7.5 DST hardening. Fee/VAT math, NVS layout, 48-hour scrolling behaviour and Midnight Bridge logic are unchanged.
 
 ---
 
 ## Version Highlights
+
+### v7.7 - Automatic Fallback Price Source (2026-12-26)
+
+One change on top of v7.6: the primary price source now has a fallback, so a
+provider outage no longer leaves the display empty. Fee/VAT math, NVS layout,
+DST logic, 48-hour scrolling behaviour, Midnight Bridge logic and button
+handling are unchanged, and all v7.6 fixes (H, I, J) are preserved.
+
+- **Fix K - the primary is tried first, the fallback only after it fails.**
+  The fallback (`https://spot.56k.guru/api/v2/hass`) is consulted from
+  exactly three places, all of them inside `fetchAndProcessData()` and all
+  of them only after the primary has already failed: the HTTP request failed,
+  the response could not be parsed as JSON, or the response held the wrong
+  market day. Whenever the primary answers, the fallback is not contacted at
+  all.
+- **The fallback is translated into the primary's own JSON schema.** The
+  fallback payload is converted into `{"unix_seconds":[...],"price":[...]}`
+  and then handed to the unchanged `processJsonData()` /
+  `saveDataToNVS()` path, so NVS persistence, the DST-aware hour-block
+  logic, the Midnight Bridge, the fee/VAT math and the LCD rendering behave
+  identically no matter which source the data came from.
+- **Units are handled exactly once.** The primary publishes EUR/MWh and the
+  fallback publishes EUR/kWh; every fallback price is multiplied by 1000 on the
+  way in, so the stored value - and therefore every displayed price - is
+  identical to what the primary would have produced.
+- **15-minute resolution is pinned.** `interval=PT15M` is explicit in the
+  fallback URL because the firmware hardcodes four quarter-hour slots per hour
+  block, and `interval=PT60M` returns an empty data array for SI.
+- **Memory-safe.** The fallback response is ~14 kB with 288 entries, which
+  would need a ~24 kB ArduinoJson document. A small hand-written scanner
+  extracts only the entries belonging to today and tomorrow into two static
+  100-slot buffers instead.
+- **Safe by construction.** A day is only accepted when it holds at least 92
+  slots (92 on a spring-forward day, 96 normally, 100 on a fall-back day), the
+  target day is validated *before* the live document is touched, and the
+  fallback never replaces a day the primary has already delivered.
+- **Diagnostics.** The secondary status screen now shows whether the last
+  accepted data came from the primary or from the fallback, together with the
+  fallback success/failure counters. A failed request now reports the reason
+  from the core's own `HTTPClient::errorToString()` table, so the wording
+  always matches the core the firmware was built with.
+- **Verified on the device.** v7.7 was flashed to the XIAO ESP32-C3 (core
+  4.0.0) and confirmed from the serial monitor: the instant `rc=-1` refusal is
+  gone, and the fallback answered with 14 163 bytes and 96 slots for today and
+  96 for tomorrow, which were accepted and stored in NVS. The primary source
+  was unreachable from the device at that moment (TCP connect timeout, then
+  read timeout) and the failover covered it.
+- **Fix L - HTTPS requests need an explicit TLS trust anchor.** This one is
+  not about the fallback: it breaks **every** HTTPS request this firmware
+  makes, the primary one included. Arduino-ESP32 core 4.x removed the
+  implicit "no CA certificate = skip validation" behaviour, so a firmware that
+  only calls `http.begin(url)` has its connection refused by the TLS layer
+  **before a single packet leaves the device**. The device is online, NTP
+  works, and yet the request fails in 1 ms with `rc=-1` and the display stays
+  empty. Every request now calls `useBuiltinCACertBundle()` first, which
+  validates the server certificate against the Mozilla root CA bundle built
+  into the core (about 70 kB of flash, linked only when called). Core 2.x and
+  3.x still fall back to `setInsecure()` on their own, so the version guard
+  leaves those builds untouched. The request path also logs the URL it is
+  fetching and the reason a request failed.
+- **Fix L also had to fit the flash budget.** The CA bundle costs 69 290
+  bytes, and this firmware was already at 95 % of the board's default 1.25 MB
+  app partition - so the bundle does not fit there and the build fails with
+  "text section exceeds available space in board". The sketch now picks the
+  trust anchor from the partition scheme it is built with: the core passes
+  the active scheme as `ARDUINO_PARTITION_<name>`, and every scheme with a
+  1.9 MB (or larger) app partition gets the CA bundle while everything else -
+  including the board default - gets `setInsecure()`, which is what this
+  firmware did on core 2.x / 3.x anyway. **It compiles against every
+  partition scheme**, and the serial log says which trust anchor is in use.
+  For full certificate validation, select *Tools -> Partition Scheme ->
+  Minimal SPIFFS (1.9MB APP with OTA)*: that leaves 629 kB of headroom instead
+  of 43 kB, keeps OTA, and keeps the stored WiFi credentials and prices (NVS
+  sits at the same address in every scheme).
+
+See [`CHANGELOG.md`](./CHANGELOG.md) for the full implementation details and
+the verification data.
 
 ### v7.6 - Gesture-Safe Button + Single-Market-Day Tomorrow Fetch (2026-10-10)
 
@@ -435,7 +515,7 @@ if (dataIndex == lowIdx) {
 
 ---
 
-## Behavior & Display States (v7.6)
+## Behavior & Display States (v7.7)
 
 The display changes based on which data buffer is being used and the status of the fetch:
 
@@ -444,7 +524,7 @@ The display changes based on which data buffer is being used and the status of t
 | **Normal (Today)** | Shows current prices and 15-min details. Hours are marked as HH:00. | White LED reflects current price status (Breathe, Solid, or Blink). |
 | **Scrolling (Tomorrow)** | Future prices are displayed. Hours are marked with HH:>> to indicate "Tomorrow". | **Pinned to Today:** The LEDs continue showing the _actual current_ price status even while browsing future hours. |
 | **No Data** | Displays: "No data for today, Press & hold to, refresh manually." | White LED is turned **OFF** to avoid misleading price signals. |
-| **Connecting** | "Elec. Rate SI v7.6" followed by "Connecting..." and progress dots. | Built-in LED is **OFF** until connection is established. |
+| **Connecting** | "Elec. Rate SI v7.7" followed by "Connecting..." and progress dots. | Built-in LED is **OFF** until connection is established. |
 
 ### Key UX Principle: LEDs Stay Pinned to Current Time
 
@@ -454,7 +534,7 @@ Unlike the display which can scroll through future hours, the white LED **always
 
 ---
 
-## API Call Intervals & Retry Strategy (v7.6)
+## API Call Intervals & Retry Strategy (v7.7)
 
 ### Primary Scheduling (Daily Fetch)
 
@@ -465,6 +545,26 @@ The device aims to maintain a rolling 48-hour data window by fetching today's an
 - **Tomorrow's Data (Smart Fetching):** Requested with the same explicit `&start=YYYY-MM-DD&end=YYYY-MM-DD` bounds, with `start == end` for tomorrow's local date (v7.6 Fix H). Starting at **14:00 (2 PM)** and ending at **23:00 local time**, the device checks for the next day's prices every **30 minutes** (max 19 attempts per day). After 23:00 no further tomorrow-fetch HTTP calls are issued; the Midnight Bridge handles the 00:00 rollover. This bounded window prevents excessive API calls that could trigger rate-limiting or IP bans.
 
 - **Midnight Rollover:** At exactly **00:00:00**, the device "promotes" tomorrow's data to the today buffer. If tomorrow's data was already successfully fetched and stored, **no API call is needed at midnight**.
+
+### Fallback Source (Failover, v7.7)
+
+If the primary request fails, the firmware repeats the request against a
+second, independent day-ahead price source:
+
+```text
+https://spot.56k.guru/api/v2/hass?currency=EUR&area=SI&interval=PT15M
+```
+
+- **Failover, not replacement.** The primary is always attempted first and
+  wins whenever it answers. The fallback is only contacted after the primary
+  has failed.
+- **One response, both days.** A single fallback response carries three local
+  calendar days; the firmware routes the entries into today's and tomorrow's
+  buffers by their local date, so one request can fill both.
+- **No new secrets and no new libraries.** The fallback is a plain HTTPS GET,
+  parsed by a small scanner that is part of the sketch.
+- **Cooldown.** A second fallback request is refused within 60 s of the first,
+  so a failing primary cannot turn into a burst of requests.
 
 ### Retry Logic (Exponential Backoff)
 
@@ -492,6 +592,14 @@ While not making API calls constantly, the device performs these checks continuo
 ---
 
 ## Bidding Zones (BZN) / Region Selection
+
+The fallback source (v7.7) uses the **same bidding-zone names** in its
+`area=` parameter, so one constant keeps both sources on the same market:
+
+```cpp
+const char* fallback_area = "SI";   // same zones as the primary's bzn=
+```
+
 
 The firmware currently uses:
 
@@ -724,7 +832,7 @@ The LED is driven with various patterns to indicate price level; see "LED Price 
 
 ---
 
-## Firmware Features (v7.6)
+## Firmware Features (v7.7)
 
 ### Core Display & Pricing
 
@@ -951,7 +1059,7 @@ In `processJsonData()`:
 
 A **secondary screen** (toggled via **double‑click**) provides 20 lines of status information, displayed 4 lines at a time:
 
-Typical content (updated for v7.6):
+Typical content (updated for v7.7):
 
 1. Current date and time (`HH:MM  DD.MM.YYYY`)
 2. Separator line (`--------------------`)
@@ -970,10 +1078,11 @@ Typical content (updated for v7.6):
     - `Data day: DD.MM.YYYY` or `Data day: none`
     - `Last save: DD.MM.YY` or `Last save: none`
     - `NVS: Today+Tomorrow` / `NVS: Today only` / `NVS: Empty/Old`
-17–20. Credits and version:
-    - `energy-charts.info`
+17–20. Source, credits and version:
+    - `Src: energy-charts` - or `FB <ok> ok / <err> err` when the
+      last accepted data came from the fallback source
     - `dynamic electricity`
-    - `price ticker v7.6`
+    - `price ticker v7.7`
     - `by Legolas-2025`
 
 ---
@@ -1020,7 +1129,7 @@ If NVS does not contain valid Wi‑Fi credentials, or if connecting fails repeat
 
 ---
 
-## Known Issues / Not Yet Fixed (v7.5, status after v7.6)
+## Known Issues / Not Yet Fixed (v7.5, status after v7.7)
 
 Two issues were recorded during v7.5 testing. Neither was fixed in v7.5, where
 this section was documentation only. v7.6 (Fix J) resolves the second one
@@ -1091,6 +1200,22 @@ fetch are dropped rather than queued indefinitely.
 
 ---
 ## Versioning & Changelog
+- **v7.7** - Automatic fallback price source (2026-12-26):
+  - The primary Energy-Charts source now has an automatic fallback
+    (`spot.56k.guru`) that is consulted only after the primary has
+    failed - HTTP error, JSON parse error or the wrong-day rejection
+  - The fallback payload is translated into the primary's own
+    `{"unix_seconds":[...],"price":[...]}` schema, so NVS persistence, the
+    DST-aware hour-block logic, the Midnight Bridge, the fee/VAT math and the
+    LCD rendering are all unchanged
+  - Fallback prices are multiplied by 1000 (EUR/kWh -> EUR/MWh), so every
+    displayed price is identical to the primary path
+  - `interval=PT15M` is pinned; a hand-written scanner keeps the memory
+    footprint inside the ESP32-C3's budget
+  - A day is accepted only with at least 92 slots and the target day is
+    validated before the live document is touched
+  - See highlights above; full details in [`CHANGELOG.md`](./CHANGELOG.md).
+
 - **v7.6** - Gesture-safe button + single-market-day tomorrow fetch
   (2026-10-10):
   - Tomorrow fetch now sends `&start=<date>&end=<date>` with `start == end`
@@ -1102,7 +1227,7 @@ fetch are dropped rather than queued indefinitely.
     during a blocking fetch survives
   - v7.5 known issue (b) is fixed; known issue (a) is still a freeze but no
     longer loses the gesture - see
-    [Known Issues / Not Yet Fixed](#known-issues--not-yet-fixed-v75-status-after-v76).
+    [Known Issues / Not Yet Fixed](#known-issues--not-yet-fixed-v75-status-after-v77).
   - See highlights above; full details in [`CHANGELOG.md`](./CHANGELOG.md).
 
 
@@ -1117,7 +1242,7 @@ fetch are dropped rather than queued indefinitely.
   - No fetch started within 800 ms of a button edge
   - Two issues were recorded; the double-click collapse is fixed in v7.6, the
     freeze itself is still open — see
-    [Known Issues / Not Yet Fixed](#known-issues--not-yet-fixed-v75-status-after-v76).
+    [Known Issues / Not Yet Fixed](#known-issues--not-yet-fixed-v75-status-after-v77).
   - See highlights above; full details in [`CHANGELOG.md`](./CHANGELOG.md).
 - **v7.4** – Fetch scheduling fix: button responsiveness (2026-10-04). 
   See highlights above; full details in [CHANGELOG.md](./CHANGELOG.md).
@@ -1173,6 +1298,11 @@ Electricity price data provided by
 **[Energy-Charts](https://energy-charts.info)** (Fraunhofer ISE)
 via the [Energy-Charts API](https://api.energy-charts.info),
 licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+
+The optional fallback source is
+**[spot.56k.guru](https://spot.56k.guru)**, which republishes ENTSO-E
+Transparency Platform data. It is contacted only when the primary source has
+failed.
 
 ---
 
